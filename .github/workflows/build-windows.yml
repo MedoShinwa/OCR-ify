@@ -1,0 +1,330 @@
+name: Build OCR-ify for Windows
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      llama_ref:
+        description: "llama.cpp git ref with Granite Docling V2 support (PR #33607 until it is merged; then e.g. 'master' or a release tag like 'b9000')"
+        type: string
+        default: "refs/pull/33607/head"
+      bundle_pytorch_models:
+        description: "Also bundle the PyTorch/Docling models (~1.5 GB) for the PyTorch and Fast engines"
+        type: boolean
+        default: false
+      allow_llama_test_failure:
+        description: "Build the app even if the real-model llama.cpp test fails (only a warning then)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # needed to publish a Release when a v* tag is pushed
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12.10"     # embeddable Python used inside the Windows bundle
+  LLAMA_REF: ${{ inputs.llama_ref || 'refs/pull/33607/head' }}
+  VULKAN_VERSION: "1.4.357.0"   # same Vulkan SDK as llama.cpp's own CI
+
+jobs:
+  # ---------------------------------------------------------------------------
+  test:
+    name: Tests (Linux, no models)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install CPU PyTorch
+        run: pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest
+      - name: Run tests
+        run: python -m pytest -q
+      - name: Self-test
+        run: python -m ocrify selftest
+
+  # ---------------------------------------------------------------------------
+  llama-model:
+    name: llama.cpp model (convert, quantize, real end-to-end test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch llama.cpp (${{ env.LLAMA_REF }})
+        run: |
+          git init -q llama.cpp && cd llama.cpp
+          git remote add origin https://github.com/ggml-org/llama.cpp.git
+          git fetch -q --depth 1 origin "$LLAMA_REF"
+          git checkout -q FETCH_HEAD
+          echo "LLAMA_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Build llama-server and llama-quantize (CPU)
+        run: |
+          cmake -S llama.cpp -B llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_OPENSSL=OFF
+          cmake --build llama.cpp/build --target llama-server llama-quantize -j "$(nproc)"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Convert IBM's official weights to GGUF (with this exact llama.cpp)
+        id: convert
+        continue-on-error: true
+        run: |
+          python -m venv conv && . conv/bin/activate
+          pip install -q -r llama.cpp/requirements/requirements-convert_hf_to_gguf.txt huggingface_hub
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('ibm-granite/granite-docling-v2-500m', local_dir='hf-model')"
+          mkdir -p gguf
+          python llama.cpp/convert_hf_to_gguf.py hf-model --outtype f16 --outfile gguf/granite-docling-v2-500m-f16.gguf
+          python llama.cpp/convert_hf_to_gguf.py hf-model --mmproj --outtype f16 --outfile gguf/granite-docling-v2-500m-mmproj-f16.gguf
+          echo "Converted from ibm-granite/granite-docling-v2-500m with llama.cpp $LLAMA_REF ($LLAMA_COMMIT)" > gguf/SOURCE.txt
+
+      - name: Fallback - community GGUF conversion
+        if: steps.convert.outcome != 'success'
+        run: |
+          echo "::warning::Converting IBM's weights failed; using the community GGUF files (MohammadAminDHM/granite-docling-v2-500m-llama.cpp) instead."
+          rm -rf gguf && mkdir -p gguf
+          pip install -q huggingface_hub
+          python - <<'EOF'
+          import shutil
+          from huggingface_hub import hf_hub_download
+          repo = "MohammadAminDHM/granite-docling-v2-500m-llama.cpp"
+          for remote, local in [("granite-docling-v2-500m-text-f16.gguf", "granite-docling-v2-500m-f16.gguf"),
+                                ("granite-docling-v2-500m-mmproj-f16.gguf", "granite-docling-v2-500m-mmproj-f16.gguf")]:
+              shutil.copy(hf_hub_download(repo, remote), f"gguf/{local}")
+          EOF
+          echo "Community GGUF from MohammadAminDHM/granite-docling-v2-500m-llama.cpp" > gguf/SOURCE.txt
+
+      - name: Quantize to Q8_0 and Q4_K_M
+        run: |
+          Q=llama.cpp/build/bin/llama-quantize
+          $Q gguf/granite-docling-v2-500m-f16.gguf gguf/granite-docling-v2-500m-Q8_0.gguf Q8_0
+          $Q gguf/granite-docling-v2-500m-f16.gguf gguf/granite-docling-v2-500m-Q4_K_M.gguf Q4_K_M
+          rm gguf/granite-docling-v2-500m-f16.gguf
+          ls -la gguf
+
+      - name: Install OCR-ify
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+
+      - name: End-to-end test with the real model (llama.cpp, CPU)
+        continue-on-error: ${{ inputs.allow_llama_test_failure == true }}
+        run: |
+          python -m ocrify selftest -o e2e/sample
+          time python -m ocrify convert "e2e/sample/OCR-ify self-test - printable.pdf" --to 1 \
+            --engine llama --device cpu --quant q8 --markdown \
+            --llama-server llama.cpp/build/bin/llama-server --gguf-dir gguf -o e2e/out
+          python - <<'EOF'
+          import pathlib
+          md = pathlib.Path("e2e/out/OCR-ify self-test - printable.md").read_text(encoding="utf-8")
+          print(md[:3000])
+          assert "Solar" in md, "The model's output doesn't contain the page title"
+          EOF
+
+      - name: llama-server log
+        if: always()
+        run: tail -n 120 ~/.local/share/ocrify/logs/llama-server.log || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gguf
+          path: gguf
+          retention-days: 3
+          compression-level: 0
+
+  # ---------------------------------------------------------------------------
+  llama-windows:
+    name: llama.cpp for Windows (Vulkan + CPU)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Fetch llama.cpp (${{ env.LLAMA_REF }})
+        shell: pwsh
+        run: |
+          git init -q llama.cpp; Set-Location llama.cpp
+          git remote add origin https://github.com/ggml-org/llama.cpp.git
+          git fetch -q --depth 1 origin "$env:LLAMA_REF"
+          git checkout -q FETCH_HEAD
+          "LLAMA_COMMIT=$(git rev-parse HEAD)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/${env:VULKAN_VERSION}/windows/vulkansdk-windows-X64-${env:VULKAN_VERSION}.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\${env:VULKAN_VERSION}"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\${env:VULKAN_VERSION}\bin"
+
+      - name: Install Ninja and LLVM
+        shell: pwsh
+        run: |
+          choco install ninja -y --no-progress
+          choco install llvm --version=22.1.8 -y --no-progress
+          Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
+
+      - name: Build (Vulkan backend + every CPU variant, picked at run time)
+        shell: pwsh
+        working-directory: llama.cpp
+        run: |
+          # GGML_OPENMP=OFF: no extra OpenMP runtime DLL to ship. GGML_CPU_ALL_VARIANTS: one CPU
+          # backend per instruction set (the "alderlake" one suits an Intel N100).
+          cmake -S . -B build -G "Ninja Multi-Config" `
+            -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake `
+            -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON `
+            -DGGML_VULKAN=ON -DGGML_OPENMP=OFF `
+            -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_OPENSSL=OFF
+          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Collect llama-server and its DLLs
+        shell: pwsh
+        run: |
+          $out = "llama-bin"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $bin = "llama.cpp/build/bin/Release"
+          Copy-Item "$bin/*.dll" $out
+          Copy-Item "$bin/llama-server.exe" $out
+          Copy-Item "$bin/llama-mtmd-cli.exe" $out -ErrorAction SilentlyContinue
+          Copy-Item llama.cpp/LICENSE "$out/LICENSE-llama.cpp.txt"
+          "llama.cpp $env:LLAMA_REF ($env:LLAMA_COMMIT), Vulkan SDK $env:VULKAN_VERSION" | Out-File -Encoding utf8 "$out/BUILD_INFO.txt"
+          Get-ChildItem $out | Format-Table Name, Length
+          if (-not (Get-ChildItem $out -Filter "ggml-vulkan*.dll")) { throw "ggml-vulkan.dll was not built" }
+          & "$out/llama-server.exe" --version
+          & "$out/llama-server.exe" --list-devices
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-win-vulkan
+          path: llama-bin
+          retention-days: 3
+
+  # ---------------------------------------------------------------------------
+  windows:
+    name: Windows app (bundle, end-to-end test, installer)
+    needs: [test, llama-model, llama-windows]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      BUNDLE_PYTORCH_MODELS: ${{ inputs.bundle_pytorch_models && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: llama-win-vulkan
+          path: llama-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: gguf
+          path: gguf
+
+      - name: Work out the version
+        shell: pwsh
+        run: |
+          $init = Get-Content ocrify/__init__.py -Raw
+          $v = [regex]::Match($init, '__version__\s*=\s*"([^"]+)"').Groups[1].Value
+          if ("${{ github.ref_type }}" -eq "tag") { $v = "${{ github.ref_name }}".TrimStart("v") }
+          elseif ("${{ github.event_name }}" -ne "workflow_dispatch") { $v = "$v-dev.${{ github.run_number }}" }
+          "APP_VERSION=$v" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Host "Version: $v"
+
+      - name: Build portable bundle
+        shell: pwsh
+        run: |
+          $bundlePt = $env:BUNDLE_PYTORCH_MODELS -eq "true"
+          ./packaging/windows/build_portable.ps1 -PythonVersion $env:PYTHON_VERSION -Version $env:APP_VERSION `
+            -LlamaDir llama-bin -GgufDir gguf -BundleModels:$bundlePt
+
+      - name: End-to-end test of the bundle (real model, llama.cpp on CPU - runners have no GPU)
+        continue-on-error: ${{ inputs.allow_llama_test_failure == true }}
+        shell: pwsh
+        run: |
+          $py = "build/OCR-ify/python/python.exe"
+          $tmp = $env:RUNNER_TEMP
+          & $py -m ocrify selftest -o "$tmp/e2e"
+          if ($LASTEXITCODE) { throw "self-test failed" }
+          & $py -m ocrify convert "$tmp/e2e/OCR-ify self-test - printable.pdf" --to 1 --engine llama `
+            --device cpu --quant q4 --markdown -o "$tmp/e2e-out"
+          if ($LASTEXITCODE) {
+            Get-Content build/OCR-ify/data/logs/llama-server.log -Tail 120 -ErrorAction SilentlyContinue
+            throw "End-to-end conversion with llama.cpp failed"
+          }
+          $md = Get-Content "$tmp/e2e-out/OCR-ify self-test - printable.md" -Raw -Encoding utf8
+          Write-Host $md.Substring(0, [Math]::Min(2000, $md.Length))
+          if ($md -notmatch "Solar") { throw "The model's output doesn't contain the page title" }
+
+      - name: Smoke-test the GUI server
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "build/OCR-ify/python/python.exe" -ArgumentList "-m","ocrify","--no-browser","--port","7871" -PassThru -WorkingDirectory "build/OCR-ify"
+          $ok = $false
+          foreach ($i in 1..60) {
+            Start-Sleep -Seconds 2
+            try { $r = Invoke-RestMethod http://127.0.0.1:7871/api/ping; if ($r.app -eq "OCR-ify") { $ok = $true; break } } catch {}
+          }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { throw "OCR-ify server did not start" }
+          Write-Host "Server answered: $($r | ConvertTo-Json -Compress)"
+          if (-not (Test-Path build/OCR-ify/OCR-ify.exe)) { throw "launcher missing" }
+          # leave the bundle clean for the installer (keep bundled PyTorch models only)
+          if ($env:BUNDLE_PYTORCH_MODELS -eq "true") {
+            Remove-Item build/OCR-ify/data/logs, build/OCR-ify/data/jobs, build/OCR-ify/data/settings.json, build/OCR-ify/data/docling-cache -Recurse -Force -ErrorAction SilentlyContinue
+          } else {
+            Remove-Item build/OCR-ify/data -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          & $iscc /Q "/DAppVersion=$env:APP_VERSION" packaging/windows/OCR-ify.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          Get-ChildItem dist | Format-Table Name, @{n="MB";e={[math]::Round($_.Length/1MB)}}
+
+      - name: Upload portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: OCR-ify-${{ env.APP_VERSION }}-portable
+          path: dist/*.zip
+          compression-level: 0
+          retention-days: 7
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: OCR-ify-${{ env.APP_VERSION }}-setup
+          path: dist/*-setup.exe
+          compression-level: 0
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: OCR-ify ${{ env.APP_VERSION }}
+          files: |
+            dist/*.zip
+            dist/*-setup.exe
+          body: |
+            **OCR-ify ${{ env.APP_VERSION }}** – turn PDFs and images into printable A4 PDFs with Granite Docling V2 500M, locally on your GPU (Vulkan) or CPU.
+
+            * `OCR-ify-${{ env.APP_VERSION }}-setup.exe` – installer (per-user, no admin rights needed)
+            * `OCR-ify-${{ env.APP_VERSION }}-win64-portable*.zip` – portable: unzip anywhere and run `OCR-ify.exe`
+
+            Includes llama.cpp (`${{ env.LLAMA_REF }}`) built with Vulkan, and the Granite Docling V2 500M model as GGUF (8-bit and 4-bit).

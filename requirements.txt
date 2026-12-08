@@ -1,0 +1,24 @@
+# OCR-ify runtime dependencies.
+#
+# On Windows, PyTorch from PyPI is already the CPU build. On Linux, install the
+# much smaller CPU build first:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+torch>=2.6
+torchvision>=0.21
+
+# Docling 2.157 ships the Granite Docling V2 500M preset ("granite_docling_v2_500m").
+docling[vlm,rapidocr]==2.157.0
+transformers>=5.23,<6
+
+# A4 PDF rendering
+reportlab==5.1.3
+pypdfium2>=4.30
+Pillow>=10.4
+pyphen>=0.15
+arabic-reshaper>=3.0
+python-bidi>=0.6
+
+# Local web GUI
+flask>=3.0,<4
+waitress>=3.0
+psutil>=5.9

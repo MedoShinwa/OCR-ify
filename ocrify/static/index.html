@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OCR-ify</title>
+<link rel="icon" href="/static/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+<script>window.OCRIFY = { token: "{{TOKEN}}", version: "{{VERSION}}" };</script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <img src="/static/logo.svg" alt="" width="34" height="34">
+    <div>
+      <h1>OCR-ify</h1>
+      <p>PDFs &amp; images → clean, printable A4 · Granite Docling V2 500M · runs 100% on this PC</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <span id="memChip" class="chip" title="Memory used by OCR-ify">RAM …</span>
+    <span id="modelChip" class="chip" title="Model status">Checking models…</span>
+    <button id="quitBtn" class="btn ghost small" title="Stop OCR-ify">Quit</button>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ============ settings column ============ -->
+  <section class="panel settings" aria-label="Settings">
+    <div id="drop" class="dropzone" tabindex="0" role="button" aria-label="Choose a PDF or image">
+      <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp" hidden>
+      <div class="drop-empty">
+        <svg viewBox="0 0 48 48" width="40" height="40" aria-hidden="true"><path d="M14 6h14l10 10v26H14z" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M28 6v10h10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/><path d="M26 36V22m-6 6 6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <strong>Drop a PDF or image here</strong>
+        <span>or click to choose · PDF, PNG, JPG, TIFF, BMP, WEBP</span>
+      </div>
+      <div class="drop-file" hidden>
+        <div class="file-icon" id="fileIcon">PDF</div>
+        <div class="file-meta">
+          <strong id="fileName"></strong>
+          <span id="fileInfo"></span>
+        </div>
+        <button class="btn ghost small" id="changeFile" type="button">Change</button>
+      </div>
+      <div class="drop-progress" hidden><div class="bar"><i id="uploadBar"></i></div><span>Uploading…</span></div>
+    </div>
+
+    <fieldset class="group">
+      <legend>Engine</legend>
+      <label class="engine">
+        <input type="radio" name="engine" value="llama" checked>
+        <span>
+          <b>Granite Docling V2 500M · llama.cpp</b>
+          <small>Best quality, smallest memory use. Runs on your GPU through Vulkan, or on the CPU. Reads each whole page: text, tables, formulas, figures.</small>
+        </span>
+      </label>
+      <div class="engine-opts" id="llamaOpts">
+        <div class="grid2">
+          <label>Run on
+            <select id="llama_device"><option value="gpu">GPU (Vulkan)</option><option value="cpu">CPU</option></select>
+          </label>
+          <label>Model
+            <select id="llama_quant"><option value="q8">8-bit (accurate)</option><option value="q4">4-bit (fastest)</option></select>
+          </label>
+        </div>
+        <p class="muted small" id="gpuInfo">Looking for a GPU…</p>
+      </div>
+      <label class="engine">
+        <input type="radio" name="engine" value="vlm">
+        <span>
+          <b>Granite Docling V2 500M · PyTorch</b>
+          <small>Same model through PyTorch on the CPU (about 2.2 GB of RAM in float32). A fallback if llama.cpp gives you trouble.</small>
+        </span>
+      </label>
+      <label class="engine">
+        <input type="radio" name="engine" value="fast">
+        <span>
+          <b>Fast</b>
+          <small>Docling layout + OCR + table models. Seconds per page. Ideal for long or digital (non-scanned) PDFs.</small>
+        </span>
+      </label>
+    </fieldset>
+
+    <fieldset class="group">
+      <legend>Pages</legend>
+      <div class="row">
+        <label class="pill"><input type="radio" name="pagemode" value="all" checked> All</label>
+        <label class="pill"><input type="radio" name="pagemode" value="range"> Range</label>
+        <span class="range" id="rangeBox">
+          <input type="number" id="pageFrom" min="1" value="1" aria-label="First page"> –
+          <input type="number" id="pageTo" min="1" value="1" aria-label="Last page">
+          <small id="pageOf"></small>
+        </span>
+      </div>
+    </fieldset>
+
+    <fieldset class="group">
+      <legend>Output</legend>
+      <label class="check"><input type="checkbox" id="make_full" checked> Printable A4 PDF <small>full content, reflowed</small></label>
+      <label class="check"><input type="checkbox" id="make_summary"> Summary A4 PDF <small>key points + condensed text</small></label>
+      <div class="slider" id="ratioRow">
+        <input type="range" id="summary_ratio" min="10" max="60" step="5" value="30">
+        <span id="ratioLabel">keep ≈30%</span>
+      </div>
+      <div class="row wrap">
+        <span class="muted">Also save:</span>
+        <label class="check inline"><input type="checkbox" id="export_md" checked> Markdown</label>
+        <label class="check inline"><input type="checkbox" id="export_html"> HTML</label>
+        <label class="check inline"><input type="checkbox" id="export_json"> Docling JSON</label>
+      </div>
+    </fieldset>
+
+    <details class="group" open>
+      <summary>A4 layout</summary>
+      <div class="grid2">
+        <label>Font size
+          <select id="font_size"><option>9</option><option>10</option><option selected>10.5</option><option>11</option><option>12</option><option>13</option></select>
+        </label>
+        <label>Typeface
+          <select id="font_style"><option value="sans">Sans (Segoe UI)</option><option value="serif">Serif (Georgia)</option></select>
+        </label>
+        <label>Columns
+          <select id="columns"><option value="1">1 column</option><option value="2">2 columns (saves paper)</option></select>
+        </label>
+        <label>Margins
+          <select id="margins"><option value="narrow">Narrow</option><option value="normal" selected>Normal</option><option value="wide">Wide</option></select>
+        </label>
+      </div>
+      <label class="full">Title <input type="text" id="title" placeholder="Detected automatically"></label>
+      <div class="toggles">
+        <label class="check"><input type="checkbox" id="include_images" checked> Images &amp; figures</label>
+        <label class="check"><input type="checkbox" id="include_tables" checked> Tables</label>
+        <label class="check"><input type="checkbox" id="toc" checked> Contents + bookmarks</label>
+        <label class="check"><input type="checkbox" id="justify" checked> Justified text</label>
+        <label class="check"><input type="checkbox" id="keep_page_breaks"> Keep original page breaks</label>
+        <label class="check"><input type="checkbox" id="grayscale_images"> Grayscale images (ink saver)</label>
+      </div>
+    </details>
+
+    <details class="group">
+      <summary>Advanced</summary>
+      <p class="sub">Memory</p>
+      <label class="check"><input type="checkbox" id="free_memory" checked> Free memory after each conversion <small>next conversion starts a little slower</small></label>
+      <div class="row wrap"><button class="btn ghost small" id="freeNow" type="button">Free memory now</button><span class="muted small" id="memText"></span></div>
+      <p class="sub">Granite Docling V2 500M · PyTorch</p>
+      <label class="check"><input type="checkbox" id="vlm_fine_route"> High detail for dense pages &amp; small print <small>slower</small></label>
+      <div class="grid2">
+        <label>Precision
+          <select id="vlm_dtype"><option value="float32">float32 (fastest on CPU)</option><option value="bfloat16">bfloat16 (half the RAM)</option></select>
+        </label>
+        <label>CPU threads
+          <input type="number" id="threads" min="0" max="64" value="0">
+        </label>
+      </div>
+      <p class="sub">Fast engine</p>
+      <label class="check"><input type="checkbox" id="force_ocr"> OCR every page (for scans with a bad text layer)</label>
+      <label>Table recognition
+        <select id="table_mode"><option value="fast">Fast</option><option value="accurate">Accurate</option></select>
+      </label>
+      <p class="sub">Files</p>
+      <label class="full">Output folder
+        <span class="row"><input type="text" id="outputDir"><button class="btn ghost small" id="saveDir" type="button">Save</button></span>
+      </label>
+      <p class="sub">Models</p>
+      <p class="muted small" id="modelText">…</p>
+      <div class="row wrap">
+        <button class="btn ghost small" id="dlLlama" type="button">Download llama.cpp model</button>
+        <button class="btn ghost small" id="dlVlm" type="button">Download PyTorch 500M model</button>
+        <button class="btn ghost small" id="dlFast" type="button">Download Fast-engine models</button>
+      </div>
+    </details>
+
+    <div class="actions">
+      <button class="btn primary" id="convertBtn" type="button" disabled>Convert</button>
+      <button class="btn ghost" id="rerenderBtn" type="button" hidden title="Apply the Output and A4 layout settings to the last result without converting again">Re-layout last result</button>
+    </div>
+  </section>
+
+  <!-- ============ results column ============ -->
+  <section class="panel results" aria-label="Results">
+    <div id="empty" class="empty">
+      <div class="sheet" aria-hidden="true"><i></i><i></i><i class="short"></i><b></b><i></i><i class="short"></i></div>
+      <h2>Make any PDF printable</h2>
+      <ol>
+        <li><b>Choose</b> a PDF or a photo/scan of a page.</li>
+        <li><b>Pick</b> the engine and how you want the A4 pages laid out.</li>
+        <li><b>Convert</b> — you get a clean A4 PDF (and an optional summary) ready to print.</li>
+      </ol>
+      <p class="muted">Everything runs locally, on your GPU (Vulkan) or CPU. Nothing is uploaded anywhere.</p>
+    </div>
+
+    <div id="jobCard" class="job" hidden>
+      <div class="job-head">
+        <div>
+          <h2 id="jobTitle"></h2>
+          <p id="jobSub" class="muted"></p>
+        </div>
+        <button class="btn ghost small" id="cancelBtn" type="button">Cancel</button>
+      </div>
+      <div class="progress"><i id="progBar"></i></div>
+      <div class="job-stats">
+        <span id="jobMsg"></span>
+        <span id="jobTime" class="muted"></span>
+      </div>
+      <div id="warnBox" class="warn" hidden></div>
+      <div id="errBox" class="error" hidden></div>
+      <div id="outBox" class="outputs" hidden>
+        <div class="row wrap" id="outButtons"></div>
+      </div>
+      <details class="log"><summary>Activity log</summary><pre id="jobLog"></pre></details>
+    </div>
+
+    <div id="previewCard" class="preview" hidden>
+      <div class="tabs" id="previewTabs"></div>
+      <iframe id="previewFrame" title="PDF preview"></iframe>
+    </div>
+
+    <div class="history" id="historyBox" hidden>
+      <h3>Recent</h3>
+      <ul id="historyList"></ul>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
